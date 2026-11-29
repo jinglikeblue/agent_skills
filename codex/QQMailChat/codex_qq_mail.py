@@ -220,6 +220,16 @@ def get_default_recipient(*, edit=False):
         return recipient
 
 
+def read_default_recipient():
+    # A background Stop Hook can reuse a saved address without opening the settings window.
+    try:
+        with closing(sqlite3.connect(NOTICE_PREFERENCES.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            saved = db.execute("SELECT recipient FROM preferences WHERE id=1").fetchone()
+        return email_address(saved[0]) if saved and isinstance(saved[0], str) else None
+    except (sqlite3.Error, ValueError):
+        return None
+
+
 def chat_id(reference):
     reference = reference.strip()
     try:
@@ -510,10 +520,10 @@ def record_turn_question(key, question, recipient, *, use_default=False):
             )
 
 
-def take_turn_notice(key, route=None):
+def take_turn_notice(key, route=None, *, title_marked=False):
     if not key:
         return (read_route(route) if route else None), ""
-    if not route and not TURN_NOTICES.is_file():
+    if not (route or title_marked or TURN_NOTICES.is_file()):
         return None, ""
     with closing(sqlite3.connect(TURN_NOTICES, timeout=2)) as db, db:
         ensure_turn_tables(db)
@@ -521,6 +531,11 @@ def take_turn_notice(key, route=None):
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT recipient FROM notices WHERE turn_key=?", (key,)).fetchone()
         recipient = row[0] if row is not None else (read_route(route) if route else None)
+        # A claimed row has a NULL recipient. Keep it distinct from an unclaimed turn.
+        if row is None and not recipient and title_marked:
+            recipient = read_default_recipient()
+            if not recipient:
+                print("标题包含 [通知]，但还没有可用的默认收件邮箱。", file=sys.stderr)
         if recipient:
             db.execute(
                 "INSERT INTO notices VALUES (?, NULL, unixepoch()) ON CONFLICT(turn_key) "
@@ -535,6 +550,19 @@ def take_turn_notice(key, route=None):
 def latest_state_db():
     databases = (path for path in CODEX_PROFILE.glob("state_*.sqlite") if path.stem.removeprefix("state_").isdigit())
     return max(databases, key=lambda path: int(path.stem.removeprefix("state_")), default=None)
+
+
+def title_requests_notice(thread_id):
+    # Match the stored title before subject formatting changes its ASCII brackets.
+    state = latest_state_db() if thread_id else None
+    if state is None:
+        return False
+    try:
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            row = db.execute("SELECT name FROM threads WHERE id=?", (thread_id,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and isinstance(row[0], str) and "[通知]" in row[0])
 
 
 def reply_turn_events(transcript, *, turn_id=None):
@@ -702,7 +730,9 @@ def run_hook():
     if event.get("hook_event_name") == "Stop" and SETTINGS.is_file():
         thread_id = hook_chat_id(event)
         route = ROUTES / f"{thread_id}.json" if thread_id else None
-        recipient, question = take_turn_notice(turn_key(event), route)
+        key = turn_key(event)
+        title_marked = bool(key and title_requests_notice(thread_id))
+        recipient, question = take_turn_notice(key, route, title_marked=title_marked)
         if recipient and not reply_covers_recipient(event, thread_id, recipient):
             subject, body = notice_content(event, question)
             send_notice(test=False, recipient=recipient, subject=subject, body=body, thread_id=thread_id)

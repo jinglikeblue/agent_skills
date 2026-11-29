@@ -197,6 +197,8 @@
     }
     .note summary { color: var(--link); cursor: pointer; }
     .note p { margin: 4px 0 0; }
+    .recipient-order { margin: 5px 0 0; padding-left: 1.4em; }
+    .recipient-order li + li { margin-top: 4px; }
     .notification { margin-top: 18px; }
     .hook-flow { grid-template-columns: minmax(0, 1.2fr) repeat(2, minmax(0, 1fr)); }
     .hook-flow .phase { border-top: 3px solid #95c4b9; }
@@ -423,7 +425,7 @@
             <div class="fork">
               <div class="branch">
                 <strong>指定一个地址</strong>
-                <p>本轮使用该地址，优先于默认地址和会话订阅。填了多个地址时提示只选一个。</p>
+                <p>该地址只用于本轮，优先于默认地址和长期订阅。填了多个地址时提示只选一个。</p>
               </div>
               <div class="branch">
                 <strong>省略地址</strong>
@@ -446,15 +448,21 @@
           <h3 id="stop-title">任务结束时选定收件人 <span>Stop</span></h3>
           <div class="flow">
             <div class="node initial">
-              <strong>任务结束，领取本轮通知记录</strong>
-              <p>优先使用本轮地址。本轮没有通知记录时读取该会话的长期订阅地址。</p>
+              <strong>任务结束，读取当前会话标题</strong>
+              <span class="exit">本轮通知已领取 → 结束。</span>
             </div>
             <div class="arrow" aria-hidden="true"></div>
             <div class="node decision">
-              <strong>找到收件地址？</strong>
-              <span class="exit">否 → 结束，包括重复触发已经领取的通知。</span>
+              <strong>按优先级选择本轮收件人</strong>
+              <!-- Ordered fallbacks mirror recipient selection in the Stop Hook. -->
+              <ol class="recipient-order">
+                <li>本轮已登记的地址（临时地址仅用一轮）</li>
+                <li>当前会话的长期订阅地址</li>
+                <li>标题含 <code>[通知]</code> 时，用已保存的默认邮箱</li>
+              </ol>
+              <span class="exit">没有可用地址 → 结束。标题含标记但缺少默认邮箱时，记录原因。</span>
             </div>
-            <div class="arrow label">是</div>
+            <div class="arrow label">找到收件地址</div>
             <div class="node decision">
               <strong>同一轮已经为该地址登记邮件回信？</strong>
               <span class="exit">是 → 由监听程序<a href="#completion-reply">发送原线程完成回信</a>。</span>

@@ -42,8 +42,8 @@ class ReplyNotificationTest(unittest.TestCase):
         inbox.init_state(self.db)
         self.transcript = root / f"rollout-2026-01-01-{THREAD}.jsonl"
         with contextlib.closing(sqlite3.connect(root / "state_5.sqlite")) as state, state:
-            state.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
-            state.execute("INSERT INTO threads VALUES (?, ?)", (THREAD, str(self.transcript)))
+            state.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, name TEXT)")
+            state.execute("INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (THREAD, str(self.transcript)))
         mail.remember_reply_route(ROOT_ID, MAILBOX, SENDER, SUBJECT, THREAD)
         mail.write_json(mail.SETTINGS, {"sender": MAILBOX, "recipient": MAILBOX, "protected_code": "YQ=="})
         self.enterContext(patch.object(mail, "windows_protect", side_effect=lambda data, **_: data))
@@ -102,6 +102,73 @@ class ReplyNotificationTest(unittest.TestCase):
         with patch.object(mail.sys, "stdin", stdin), contextlib.redirect_stdout(output):
             mail.run_prompt_hook()
         return mail.turn_key(event), json.loads(output.getvalue())
+
+    def rename_chat(self, title):
+        with contextlib.closing(sqlite3.connect(mail.latest_state_db())) as state, state:
+            state.execute("UPDATE threads SET name=? WHERE id=?", (title, THREAD))
+
+    def stop_turn(self, turn_id):
+        event = {
+            "hook_event_name": "Stop", "session_id": THREAD, "turn_id": turn_id,
+            "transcript_path": str(self.transcript), "last_assistant_message": "任务已完成。",
+        }
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(event).encode("utf-8")))
+        with patch.object(mail.sys, "stdin", stdin), contextlib.redirect_stdout(io.StringIO()):
+            mail.run_hook()
+
+    def test_title_marker_uses_default_once_per_turn_and_stops_after_rename(self):
+        with (patch.object(mail, "prompt_default_recipient", return_value=SENDER) as dialog,
+              patch.object(mail, "send_notice") as send):
+            mail.get_default_recipient()
+            self.submit_prompt("检查第一项。", "first")
+            self.rename_chat("构建排查 [通知]")
+            self.stop_turn("first")
+            self.stop_turn("first")
+            self.submit_prompt("检查第二项。", "second")
+            self.stop_turn("second")
+            self.rename_chat("构建排查 ［通知］")
+            self.submit_prompt("检查第三项。", "third")
+            self.stop_turn("third")
+            dialog.assert_called_once()
+        self.assertEqual([request.kwargs["recipient"] for request in send.call_args_list], [SENDER, SENDER])
+        self.assertIn("检查第一项。", send.call_args_list[0].kwargs["body"])
+        self.assertIn("任务已完成。", send.call_args_list[1].kwargs["body"])
+
+    def test_title_marker_is_fallback_to_explicit_recipient_and_subscription(self):
+        self.rename_chat("[通知] 构建排查")
+        with (patch.object(mail, "prompt_default_recipient", return_value=SENDER),
+              patch.object(mail, "send_notice") as send, contextlib.redirect_stdout(io.StringIO())):
+            mail.get_default_recipient()
+            mail.change_route(THREAD, "subscription@example.com")
+            self.submit_prompt("检查测试。\n结束后邮件通知 override@example.com", "explicit")
+            self.stop_turn("explicit")
+            self.submit_prompt("检查构建。", "subscribed")
+            self.stop_turn("subscribed")
+        self.assertEqual([request.kwargs["recipient"] for request in send.call_args_list], [
+            "override@example.com", "subscription@example.com",
+        ])
+
+    def test_title_marker_requires_a_saved_default_without_opening_dialog(self):
+        self.rename_chat("构建排查 [通知]")
+        stderr = io.StringIO()
+        with (patch.object(mail, "prompt_default_recipient") as dialog, patch.object(mail, "send_notice") as send,
+              contextlib.redirect_stderr(stderr)):
+            self.submit_prompt("检查测试。", "missing-default")
+            self.stop_turn("missing-default")
+        dialog.assert_not_called()
+        send.assert_not_called()
+        self.assertFalse(mail.NOTICE_PREFERENCES.exists())
+        self.assertIn("还没有可用的默认收件邮箱", stderr.getvalue())
+
+    def test_title_marker_does_not_duplicate_reply_to_same_address(self):
+        self.rename_chat("构建排查 [通知]")
+        self.record_turn(self.queue_reply())
+        with (patch.object(mail, "prompt_default_recipient", return_value=SENDER),
+              patch.object(mail, "send_notice") as send):
+            mail.get_default_recipient()
+            self.stop_turn("reply-turn")
+        send.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT status FROM reply_notifications").fetchone(), ("pending",))
 
     def test_default_recipient_is_saved_and_reused_only_when_requested(self):
         with patch.object(mail, "prompt_default_recipient", return_value=SENDER) as dialog:
