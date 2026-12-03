@@ -335,7 +335,7 @@
               </div>
               <div class="branch">
                 <strong>直接回复</strong>
-                <p>优先查本机登记的 <code>In-Reply-To</code>。缺少时查 <code>References</code>，两者均缺失时凭带已登记续聊码的完整主题查找。仅提交新增正文。</p>
+                <p>优先查已登记的回复头，无法关联时查新通知主题里的会话 ID。仅凭主题 ID 的发件人须通过主动指令的允许列表和身份校验。历史续聊码仍可用于原线程。仅提交新增正文。</p>
               </div>
             </div>
             <div class="join three" aria-hidden="true"></div>
@@ -477,12 +477,12 @@
           <div class="flow">
             <div class="node">
               <strong>组装本轮问题和最终答复</strong>
-              <p>主题格式为 <code>[完成通知][工作目录名][会话名][续聊码 …]</code>。已设置设备名时，在主题前加 <code>[office-pc]</code>。工作目录名优先用唯一匹配的侧栏显示名，其次用文件夹名。</p>
+              <p>主题格式为 <code>[完成通知][工作目录名][会话名][会话ID]</code>，末段是完整 ID。已设置设备名时，在主题前加 <code>[office-pc]</code>。工作目录名优先用唯一匹配的侧栏显示名，其次用文件夹名。</p>
             </div>
             <div class="arrow" aria-hidden="true"></div>
             <div class="node outcome">
               <strong class="final">Stop Hook 尝试发送一次</strong>
-              <p>SMTP 接收后记录续聊关联，供收件人直接回复。</p>
+              <p>投递前登记原邮件与会话的关联，供收件人直接回复。</p>
             </div>
           </div>
           <p class="note"><a href="#intake">直接回复完成通知 → 继续原会话</a></p>

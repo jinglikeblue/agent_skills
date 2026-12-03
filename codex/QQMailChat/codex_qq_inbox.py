@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
@@ -30,6 +30,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 DIRECTORY = Path(__file__).resolve().parent
 CONFIG = DIRECTORY / "inbox-settings.json"
+FOLLOW_FLAG = DIRECTORY / "inbox-follow-codex.enabled"
 # A missing project is created under the current user's home unless configured otherwise.
 PROJECT_ROOT = Path.home() / "CodexMailProjects"
 POLL_SECONDS = 30
@@ -70,6 +71,10 @@ class BusyThread(RuntimeError):
         self.thread_id = thread_id
 
 
+class ListenerAlreadyRunning(RuntimeError):
+    """This mailbox profile already has a listener."""
+
+
 class AppServer:
     """Own one JSON-RPC connection and drain notifications while work is active."""
 
@@ -82,7 +87,7 @@ class AppServer:
     def __enter__(self):
         self.proc = subprocess.Popen(
             self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, encoding="utf-8", text=True,
+            stderr=subprocess.DEVNULL, encoding="utf-8", text=True, creationflags=subprocess.CREATE_NO_WINDOW,
         )
         threading.Thread(target=self.read_stdout, daemon=True).start()
         try:
@@ -236,6 +241,7 @@ class CommandMail:
     subject: str = ""
     references: tuple[str, ...] = ()
     rejection_reason: str | None = None
+    unregistered_reply: bool = False
 
 
 def reply_ids(message, field):
@@ -284,6 +290,7 @@ def parse_mail(raw, mailbox=None, device_name=""):
     workspace = chat = ""
     thread_id = None
     rejection_reason = None
+    unregistered_reply = False
     in_reply_to = reply_ids(message, "In-Reply-To")
     references = reply_ids(message, "References")
     if match:
@@ -312,7 +319,10 @@ def parse_mail(raw, mailbox=None, device_name=""):
         except ValueError as error:
             raise RejectedMail(str(error)) from error
         if thread_id is None:
-            return None, message
+            thread_id = mail.notice_subject_thread_id(command_subject.strip())
+            if thread_id is None:
+                return None, message
+            unregistered_reply = True
     references = tuple(dict.fromkeys((*references, *in_reply_to)))[-49:]
     body = message.get_body(preferencelist=("plain", "html"))
     text = body.get_content(errors="replace") if body is not None else ""
@@ -332,7 +342,7 @@ def parse_mail(raw, mailbox=None, device_name=""):
     return CommandMail(
         sender, message_id, workspace, chat, text,
         thread_id=thread_id, is_reply=is_reply, subject=subject, references=references,
-        rejection_reason=rejection_reason,
+        rejection_reason=rejection_reason, unregistered_reply=unregistered_reply,
     ), message
 
 
@@ -445,12 +455,13 @@ def sent_copy_matches(box, command, mailbox, device_name=""):
 
 def authenticated(box, config, command, message):
     # Only a reply to a registered notice can use the recipient's reply permissions.
-    if not command.is_reply and command.sender not in config["senders"]:
+    linked_reply = command.is_reply and not command.unregistered_reply
+    if not linked_reply and command.sender not in config["senders"]:
         return False
     if command.sender == config["mailbox"]:
         return sent_copy_matches(box, command, config["mailbox"], config.get("device_name", ""))
     # Standalone commands may use SPF only when that allowlisted address opted in.
-    allow_spf = command.is_reply or command.sender in config.get("spf_senders", ())
+    allow_spf = linked_reply or command.sender in config.get("spf_senders", ())
     return qq_dmarc_passes(message, command.sender) or (allow_spf and qq_spf_passes(message, command.sender))
 
 
@@ -618,7 +629,7 @@ def submit_command(db, config, command, uid):
         return
 
     with connect_codex() as server:
-        queued = command.is_reply
+        queued = command.is_reply and not command.unregistered_reply
         try:
             thread_id = resolve_chat(server, Path(config["project_root"]), command)
         except BusyThread as error:
@@ -693,7 +704,7 @@ def rejection_reason(error):
 
 
 def submit_or_record_failure(db, config, command, uid):
-    if command.is_reply:
+    if command.is_reply and not command.unregistered_reply:
         submit_command(db, config, command, uid)
         return
     try:
@@ -815,7 +826,9 @@ def checkpoint(db, mailbox, validity, uid):
                    "SET uidvalidity=excluded.uidvalidity,last_uid=excluded.last_uid", (mailbox, validity, uid))
 
 
-def poll(db, config):
+def poll(db, config, *, keep_receiving=None):
+    if keep_receiving is not None and not keep_receiving():
+        return
     with inbox_connection(config) as box:
         raw_validity = box.response("UIDVALIDITY")[1][0]
         if raw_validity is None:
@@ -840,6 +853,8 @@ def poll(db, config):
         if status != "OK":
             raise imaplib.IMAP4.error("Cannot search INBOX")
         for uid in sorted(int(value) for value in (data[0] or b"").split() if int(value) >= first_uid):
+            if keep_receiving is not None and not keep_receiving():
+                return  # Leave this UID for the next listener run.
             try:
                 raw = read_message(box, uid)
                 if raw:
@@ -861,7 +876,7 @@ def listener_lock():
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as error:
-            raise RuntimeError("收信程序已经在运行。") from error
+            raise ListenerAlreadyRunning("收信程序已经在运行。") from error
         try:
             yield
         finally:
@@ -925,15 +940,74 @@ def set_device_name(value):
     show_device(config)
 
 
-def run(config):
+def codex_desktop_state():
+    # Detect the main OpenAI desktop process in this Windows logon session, not a CLI or its App Server.
+    probe = r"""
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $session = (Get-Process -Id $PID).SessionId
+        $processes = @(Get-CimInstance Win32_Process -Filter "SessionId=$session AND (Name='ChatGPT.exe' OR Name='Codex.exe')")
+        $desktop = @($processes | Where-Object {
+            $_.ExecutablePath -match '\\WindowsApps\\OpenAI\.(?:Codex|ChatGPT(?:-Desktop)?)_[^\\]+\\app\\(?:ChatGPT|Codex)\.exe$'
+        })
+        if (-not ($desktop | Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type=' })) { exit 1 }
+        $cli = $processes | Where-Object {
+            $_.Name -eq 'Codex.exe' -and $_.ParentProcessId -in $desktop.ProcessId -and
+            $_.ExecutablePath -match '\\OpenAI\\Codex\\bin\\[^\\]+\\codex\.exe$'
+        } | Select-Object -First 1
+        if ($cli) { [Console]::WriteLine($cli.ExecutablePath) }
+        exit 0
+    """
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", probe],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, None
+    return result.returncode == 0, result.stdout.strip() or None
+
+
+def run_following_desktop(config, codex_executable):
+    # The task scheduler lacks the desktop app's transient CLI PATH. Use the live child when available.
+    def keep_receiving():
+        if not FOLLOW_FLAG.is_file():
+            return False
+        opened, desktop_cli = codex_desktop_state()
+        if not opened:
+            return False
+        executable = desktop_cli or codex_executable
+        if executable and Path(executable).is_file():
+            parent = str(Path(executable).parent)
+            path = os.environ.get("PATH", "")
+            if path.split(os.pathsep, 1)[0].casefold() != parent.casefold():
+                os.environ["PATH"] = parent + os.pathsep + path
+        return bool(shutil.which("codex.exe") or shutil.which("codex"))
+
+    if not keep_receiving():
+        return
+    os.environ["CODEX_HOME"] = str(mail.CODEX_PROFILE)
+    with (DIRECTORY / "inbox-follow-codex.log").open("a", encoding="utf-8", buffering=1) as log:
+        with redirect_stdout(log), redirect_stderr(log):
+            try:
+                run(config, keep_receiving=keep_receiving)
+            except ListenerAlreadyRunning:
+                return  # A manually started listener already holds the same profile lock.
+            print("桌面端已退出或跟随收信已取消。已停止收信。", flush=True)
+
+
+def run(config, *, keep_receiving=None):
     with listener_lock(), closing(sqlite3.connect(mail.INBOX_STATE)) as db:
         init_state(db)
         with db:
             db.execute("UPDATE reply_notifications SET status='uncertain', question=NULL WHERE status='sending'")
             db.execute("UPDATE failed_replies SET status='uncertain' WHERE status='sending'")
         show_device(config)
-        print("QQ 收信程序正在运行。按 Ctrl+C 停止。", flush=True)
-        while True:
+        mode = "跟随 Codex 桌面端。" if keep_receiving is not None else "按 Ctrl+C 停止。"
+        print(f"QQ 收信程序正在运行。{mode}", flush=True)
+        while keep_receiving is None or keep_receiving():
             try:
                 deliver_failed_replies(db, config["mailbox"])
             except sqlite3.Error as error:
@@ -943,7 +1017,7 @@ def run(config):
             except (OSError, sqlite3.Error) as error:
                 print(f"暂时无法查询完成回信（{type(error).__name__}）。", flush=True)
             try:
-                poll(db, config)
+                poll(db, config, keep_receiving=keep_receiving)
             except BusyThread:
                 print("目标会话正在运行，下一次轮询重试。", flush=True)
             except (OSError, sqlite3.Error, imaplib.IMAP4.error, RpcError) as error:
@@ -980,8 +1054,11 @@ def init_state(db):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("setup", "check", "run"):
+    for action in ("setup", "check"):
         actions.add_parser(action)
+    run_action = actions.add_parser("run")
+    run_action.add_argument("--follow-desktop", action="store_true", help="Receive while the local Codex desktop app is running.")
+    run_action.add_argument("--codex-executable", help="Fallback Codex executable for the Windows scheduled task.")
     route = actions.add_parser("route", help="Set the local device name used in email subjects.")
     route.add_argument("--device-name", required=True, help="Name without brackets. Supply an empty value to clear it.")
     options = parser.parse_args()
@@ -1003,14 +1080,17 @@ def main():
                     server.call("project/list", {"limit": 1})
                     print("本地 Codex App Server 连接成功。")
             else:
-                run(config)
+                if options.follow_desktop:
+                    run_following_desktop(config, options.codex_executable)
+                else:
+                    run(config)
     except KeyboardInterrupt:
         print("已停止收信程序。")
     except FileNotFoundError:
         print("请先运行 setup，并确认 Codex 在 PATH 中。", file=sys.stderr)
         return 1
     except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error) as error:
-        show_details = isinstance(error, (RpcError, ValueError)) or type(error) is RuntimeError
+        show_details = isinstance(error, (RpcError, ValueError, ListenerAlreadyRunning)) or type(error) is RuntimeError
         detail = str(error) if show_details else type(error).__name__
         print(f"操作失败（{detail}）。请检查 IMAP 服务和授权码。", file=sys.stderr)
         return 1

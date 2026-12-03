@@ -10,7 +10,6 @@ import json
 import ntpath
 import os
 import re
-import secrets
 import smtplib
 import sqlite3
 import ssl
@@ -46,7 +45,9 @@ ROLLOUT_NAME = re.compile(rf"rollout-.+?-({UUID_TEXT})(?:_{UUID_TEXT})?\.jsonl",
 REPLY_PREFIX = re.compile(r"^(?:(?:re|回复)\s*[:：]\s*)+", re.IGNORECASE)
 SUBJECT_MARKER = re.compile(r"\[(?:AI会话|(?i:AIChat)|完成通知)\]")
 SUBJECT_FIELD = re.compile(r"\[([^\[\]\r\n]*)\]\s*")
-NOTICE_WITH_CONTINUATION = re.compile(r"\[完成通知\](?:\[[^\[\]\r\n]*\]){2}\[续聊码 ([0-9a-f]{24})\]")
+NOTICE_FIELDS = r"\[完成通知\](?:\[[^\[\]\r\n]*\]){2}"
+NOTICE_SUBJECT = re.compile(rf"(?P<base>{NOTICE_FIELDS})(?:\[(?P<thread>{UUID_TEXT})\]|\[续聊码 [0-9a-f]{{24}}\])?", re.IGNORECASE)
+NOTICE_WITH_CONTINUATION = re.compile(rf"{NOTICE_FIELDS}\[续聊码 ([0-9a-f]{{24}})\]")
 RESERVED_DEVICE_NAMES = {"aichat", "ai会话", "完成通知"}
 INVALID_DEVICE_NAME = "设备名须含 1–32 个汉字、英文字母、数字或连字符，首尾不能是连字符，也不能使用保留名称。"
 
@@ -333,15 +334,26 @@ def find_reply_chat(mailbox, recipient, subject, in_reply_to, references, *, dev
                 f"WHERE mailbox=? AND recipient=? AND message_id IN ({placeholders})",
                 (*scope, *ids),
             ).fetchall()
-        else:
-            plain_subject, removed = REPLY_PREFIX.subn("", subject)
-            plain_subject = plain_subject.strip()
-            if not removed:
-                return None
-            _, notice_subject = split_subject_device(plain_subject)
-            code = NOTICE_WITH_CONTINUATION.fullmatch(notice_subject)
-            if not code:
-                return None
+            linked = _registered_reply_target(matches, device_name)
+            if linked:
+                return linked
+
+        plain_subject, removed = REPLY_PREFIX.subn("", subject)
+        plain_subject = plain_subject.strip()
+        if not (removed or ids):
+            return None
+        _, notice_subject = split_subject_device(plain_subject)
+        subject_thread = notice_subject_thread_id(notice_subject)
+        if subject_thread:
+            if ids and matches:
+                raise ValueError("回复主题中的设备名与已登记的原通知不一致。")
+            # A subject ID grants reply privileges only if we sent this notice to this recipient.
+            matches = db.execute(
+                "SELECT DISTINCT thread_id, subject FROM reply_routes "
+                "WHERE mailbox=? AND recipient=? AND subject=? AND thread_id=?",
+                (*scope, plain_subject, subject_thread),
+            ).fetchall()
+        elif not ids and (code := NOTICE_WITH_CONTINUATION.fullmatch(notice_subject)):
             # A genuine completion notice includes its issued code in its Message-ID.
             matches = db.execute(
                 """SELECT DISTINCT route.thread_id, route.subject FROM reply_routes AS route
@@ -353,8 +365,9 @@ def find_reply_chat(mailbox, recipient, subject, in_reply_to, references, *, dev
                    )""",
                 (*scope, plain_subject, f"%.{code[1]}@%>"),
             ).fetchall()
-    thread_ids = {thread for thread, registered_subject in matches if _matches_reply_device(registered_subject, device_name)}
-    return _unique_reply_chat(thread_ids)
+        else:
+            return None
+    return _registered_reply_target(matches, device_name)
 
 
 def _matches_reply_device(subject, device_name):
@@ -367,10 +380,35 @@ def _matches_reply_device(subject, device_name):
     return registered == device_name
 
 
-def _unique_reply_chat(thread_ids):
+def _registered_reply_target(matches, device_name):
+    thread_ids = {thread for thread, subject in matches if _matches_reply_device(subject, device_name)}
     if len(thread_ids) > 1:
         raise ValueError("回复关联到多条会话，请直接回复原始通知邮件。")
     return next(iter(thread_ids), None)
+
+
+def notice_subject_thread_id(subject):
+    notice = NOTICE_SUBJECT.fullmatch(subject)
+    return notice["thread"].lower() if notice and notice["thread"] else None
+
+
+def format_new_notice_subject(subject, thread_id):
+    # Reject unlinked completion notices rather than sending mail that cannot be continued.
+    thread_id = chat_id(thread_id) if thread_id else None
+    plain = REPLY_PREFIX.sub("", subject).strip()
+    _, notice_subject = split_subject_device(plain)
+    notice = NOTICE_SUBJECT.fullmatch(notice_subject)
+    if notice:
+        declared = notice["thread"].lower() if notice["thread"] else None
+        if thread_id and declared and thread_id != declared:
+            raise ValueError("完成通知主题中的会话 ID 与发信会话不一致。")
+        thread_id = thread_id or declared
+        if thread_id is None:
+            raise ValueError("发送完成通知时请指定本机 Codex 会话 ID。")
+        subject = plain.removesuffix(notice_subject) + notice["base"]
+    if thread_id:
+        subject += f"[{thread_id}]"
+    return subject, thread_id
 
 
 def send_notice(*, test, recipient=None, subject=None, body=None, thread_id=None, reply=None):
@@ -394,11 +432,9 @@ def send_notice(*, test, recipient=None, subject=None, body=None, thread_id=None
         base_subject = REPLY_PREFIX.sub("", base_subject).strip() or "[完成通知]"
         message["Subject"] = f"Re: {base_subject}"
     else:
-        token = secrets.token_hex(12) if thread_id and not test else None
-        message["Message-ID"] = make_msgid(idstring=token, domain=domain)
-        if token:
-            # Clients that strip reply headers can still route using the subject.
-            base_subject += f"[续聊码 {token}]"
+        if not test:
+            base_subject, thread_id = format_new_notice_subject(base_subject, thread_id)
+        message["Message-ID"] = make_msgid(domain=domain)
         message["Subject"] = base_subject
     text = "QQ 邮箱通知配置测试。" if test else body
     message.set_content(text)
@@ -410,7 +446,8 @@ def send_notice(*, test, recipient=None, subject=None, body=None, thread_id=None
             "smtp.qq.com", 465, timeout=10, context=ssl.create_default_context()
         ) as smtp:
             smtp.login(sender, code.decode("ascii"))
-            if reply and thread_id:
+            # Commit the association before SMTP can deliver a thread-bound message.
+            if thread_id and not test:
                 remember_reply_route(str(message["Message-ID"]), sender, recipient, base_subject, thread_id)
             try:
                 smtp.send_message(message)
@@ -421,8 +458,6 @@ def send_notice(*, test, recipient=None, subject=None, body=None, thread_id=None
                     raise ReplyDeliveryUncertain from error
                 raise
             accepted = True
-            if thread_id and not test and not reply:
-                remember_reply_route(str(message["Message-ID"]), sender, recipient, base_subject, thread_id)
     except OSError:
         if not accepted:
             raise

@@ -17,6 +17,7 @@ SCRIPTS = (
     "qq_mail_credentials.py",
     "qq-mail-credential-window.ps1",
     "qq-mail-recipient-window.ps1",
+    "qq-mail-follow-codex.ps1",
 )
 SKILL = Path("skills/qq-mail-notify/SKILL.md")
 

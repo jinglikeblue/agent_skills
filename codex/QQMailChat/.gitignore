@@ -6,4 +6,5 @@ routes/
 *.sqlite3*
 *.log
 inbox.lock
+inbox-follow-codex.enabled
 __pycache__/

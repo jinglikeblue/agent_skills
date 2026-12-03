@@ -26,6 +26,7 @@ MAILBOX = "bot@example.com"
 ROOT_ID = "<original.0123456789abcdef01234567@example.com>"
 PARENT_ID = "<reply@example.com>"
 SUBJECT = "[完成通知][测试项目][测试会话][续聊码 0123456789abcdef01234567]"
+ID_SUBJECT = f"[完成通知][测试项目][测试会话][{THREAD}]"
 
 
 class ReplyNotificationTest(unittest.TestCase):
@@ -297,6 +298,74 @@ class ReplyNotificationTest(unittest.TestCase):
             self.assertIn(expected, html)
         self.assertNotIn("<img", html)
         self.assertNotIn('href="javascript:', html)
+
+    def test_new_completion_mail_binds_thread_id_before_smtp(self):
+        def verify_link(message):
+            self.assertEqual(str(message["Subject"]), ID_SUBJECT)
+            self.assertEqual(mail.find_reply_chat(MAILBOX, SENDER, "Re: " + ID_SUBJECT,
+                                                  (str(message["Message-ID"]),), ()), THREAD)
+            return {}
+
+        with patch.object(mail.smtplib, "SMTP_SSL") as connection:
+            smtp = connection.return_value.__enter__.return_value
+            smtp.send_message.side_effect = verify_link
+            mail.send_notice(test=False, recipient=SENDER, subject="Re: " + SUBJECT, body="完成", thread_id=THREAD)
+            with self.assertRaisesRegex(ValueError, "请指定本机 Codex 会话 ID"):
+                mail.send_notice(test=False, recipient=SENDER, subject="[完成通知][项目][会话]", body="完成")
+            smtp.send_message.assert_called_once()
+
+    def test_follow_desktop_does_not_start_mailbox_when_desktop_is_closed(self):
+        flag = inbox.DIRECTORY / "inbox-follow-codex.enabled"
+        flag.touch()
+        with (patch.object(inbox, "FOLLOW_FLAG", flag), patch.object(inbox, "codex_desktop_state", return_value=(False, None)),
+              patch.object(inbox, "run") as listen):
+            inbox.run_following_desktop(self.config, None)
+        listen.assert_not_called()
+
+    def test_desktop_exit_leaves_unprocessed_mail_for_the_next_run(self):
+        inbox.checkpoint(self.db, MAILBOX, 42, 3)
+        box = Mock()
+        box.response.return_value = ("UIDVALIDITY", [b"42"])
+        box.uid.return_value = ("OK", [b"4 5"])
+        with (patch.object(inbox, "inbox_connection", return_value=contextlib.nullcontext(box)),
+              patch.object(inbox, "read_message", return_value=None) as read):
+            inbox.poll(self.db, self.config, keep_receiving=Mock(side_effect=[True, True, False]))
+        read.assert_called_once_with(box, 4)
+        self.assertEqual(self.db.execute("SELECT last_uid FROM checkpoint WHERE mailbox=?", (MAILBOX,)).fetchone(), (4,))
+
+    def test_new_subject_id_uses_registered_route_with_missing_or_unknown_headers(self):
+        mail.remember_reply_route("<notice@example.com>", MAILBOX, SENDER, ID_SUBJECT, THREAD)
+        for header in (None, "<unknown@example.com>"):
+            with self.subTest(header=header):
+                command, message = self.command_email("Re: " + ID_SUBJECT, "继续。\n> 上一封邮件", in_reply_to=header)
+                self.assertEqual((command.thread_id, command.text, command.unregistered_reply), (THREAD, "继续。", False))
+                with patch.object(inbox, "qq_dmarc_passes", return_value=True):
+                    self.assertTrue(inbox.authenticated(None, {**self.config, "senders": []}, command, message))
+
+    def test_unregistered_subject_id_requires_standalone_sender_permissions(self):
+        command, message = self.command_email("Re: [office-pc]" + ID_SUBJECT, "继续。\n> 上一封邮件",
+                                              in_reply_to="<unknown@example.com>", device_name="office-pc")
+        self.assertTrue(command.is_reply)
+        self.assertEqual((command.thread_id, command.text, command.unregistered_reply), (THREAD, "继续。", True))
+        with (patch.object(inbox, "qq_dmarc_passes", return_value=True) as dmarc,
+              patch.object(inbox, "qq_spf_passes", return_value=True) as spf):
+            self.assertFalse(inbox.authenticated(None, {**self.config, "senders": []}, command, message))
+            allowed = {**self.config, "senders": [SENDER]}
+            self.assertTrue(inbox.authenticated(None, allowed, command, message))
+            dmarc.return_value = False
+            self.assertFalse(inbox.authenticated(None, allowed, command, message))
+            spf.assert_not_called()
+            self.assertTrue(inbox.authenticated(None, {**allowed, "spf_senders": [SENDER]}, command, message))
+
+    def test_known_reply_header_takes_precedence_over_subject_id(self):
+        other = "12345678-89ab-4def-8123-456789abcdef"
+        command, _ = self.command_email("Re: " + ID_SUBJECT.replace(THREAD, other), "继续。", in_reply_to=ROOT_ID)
+        self.assertEqual((command.thread_id, command.unregistered_reply), (THREAD, False))
+
+    def test_subject_id_cannot_override_a_registered_reply_device(self):
+        mail.remember_reply_route("<notice@example.com>", MAILBOX, SENDER, "[office-pc]" + ID_SUBJECT, THREAD)
+        with self.assertRaisesRegex(inbox.RejectedMail, "设备名"):
+            self.command_email("Re: [home-pc]" + ID_SUBJECT, "继续。", in_reply_to="<notice@example.com>", device_name="home-pc")
 
     def test_stop_only_suppresses_matching_turn_and_recipient(self):
         self.record_turn(self.queue_reply())
