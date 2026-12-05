@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QQMailChat 更新机制方案</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      color: #202b35;
+      background: #f3f5f7;
+      --accent: #075d55;
+      --line: #dbe3e7;
+      --muted: #51616c;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; font-size: 16px; line-height: 1.7; }
+    a { color: var(--accent); text-underline-offset: 0.22em; }
+    a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .page { max-width: 1240px; margin: 0 auto; padding: 36px 36px 56px; }
+    .hero {
+      display: flex;
+      flex-direction: column;
+      padding: clamp(24px, 5vw, 52px);
+      background: #163635;
+      color: #fff;
+      border: 1px solid #163635;
+      border-radius: 18px;
+      margin-bottom: 24px;
+    }
+    .hero h1 { font-size: clamp(1.65rem, 4vw, 2.7rem); line-height: 1.2; margin: 0 0 16px; }
+    .hero .status {
+      order: -1;
+      color: #d0e9e2;
+      font-size: 0.88rem;
+      margin: 0 0 12px;
+    }
+    .hero p { margin: 0; max-width: 55em; }
+    .hero code { background: #29504d; color: #fff; }
+    .layout {
+      display: grid;
+      grid-template-columns: 13rem minmax(0, 1fr);
+      align-items: start;
+      gap: 24px;
+    }
+    nav {
+      position: sticky;
+      top: 18px;
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fff;
+    }
+    nav h2 { margin: 0 0 8px; color: var(--muted); font-size: 0.85rem; }
+    nav a {
+      display: block;
+      padding: 6px 8px;
+      color: #214a46;
+      text-decoration: none;
+      border-radius: 6px;
+      font-size: 0.94rem;
+    }
+    nav a:hover { background: #e8f4ef; text-decoration: underline; }
+    article {
+      min-width: 0;
+      padding: 28px clamp(20px, 4vw, 46px) 34px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fff;
+      overflow-wrap: anywhere;
+    }
+    section + section { border-top: 1px solid var(--line); padding-top: 24px; margin-top: 24px; }
+    section h2 { margin: 0 0 13px; font-size: 1.4rem; line-height: 1.35; scroll-margin-top: 16px; }
+    section h2:target { color: var(--accent); }
+    section p, section ol { margin: 0 0 14px; }
+    section ol { padding-inline-start: 1.6em; }
+    section li + li { margin-top: 7px; }
+    section > :last-child { margin-bottom: 0; }
+    .table-wrap { margin: 0 0 16px; border: 1px solid var(--line); border-radius: 8px; }
+    table { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 0.96rem; }
+    th, td { text-align: left; vertical-align: top; padding: 9px 13px; }
+    th { background: #eaf3f1; color: #214a46; }
+    th:first-child { width: 36%; border-top-left-radius: 7px; }
+    th:last-child { border-top-right-radius: 7px; }
+    td { border-top: 1px solid var(--line); }
+    tbody tr:nth-child(even) { background: #f8fafb; }
+    code {
+      background: #ebf4f2;
+      color: #15443f;
+      font-family: ui-monospace, "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+      padding: 0.07em 0.28em;
+      border-radius: 4px;
+      font-size: 0.91em;
+    }
+    pre {
+      overflow: auto;
+      background: #eff5f4;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 13px;
+      margin: 0 0 16px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.6;
+    }
+    pre code { background: transparent; padding: 0; }
+    @media (max-width: 760px) {
+      .page { padding: 15px 12px 30px; }
+      .layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+      .hero { margin-bottom: 14px; border-radius: 12px; }
+      nav { position: static; display: flex; flex-wrap: wrap; align-items: center; gap: 0 5px; padding: 8px 10px; }
+      nav h2 { flex: 0 0 100%; margin: 4px 8px; }
+    }
+    @media (max-width: 440px) {
+      article { padding: 20px 13px; }
+      th, td { padding: 7px 8px; }
+      table { font-size: 0.88rem; }
+    }
+    @media print {
+      :root, .hero, article, th, tbody tr:nth-child(even) { background: #fff; color: #202b35; }
+      .page { max-width: none; padding: 0; }
+      .hero, article { padding: 0; border: 0; }
+      .hero .status, .hero code { color: #202b35; background: #fff; }
+      nav { display: none; }
+      .layout { display: block; }
+      h2, thead { break-after: avoid; }
+      tr, pre { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+<h1>QQMailChat 更新机制方案</h1>
+<p class="status"><strong>审核稿</strong> · 2026 年 11 月 28 日</p>
+<p>建议先做<strong>手动检查、一键更新、一键回退</strong>。已安装的电脑只需通过现有方式升级一次，装上更新入口。之后在本机运行更新命令即可从 GitHub 下载正式版本，无需再打开 Git 工作目录。可选功能是在启动收信监听时后台检查版本，发现新版后由用户决定何时安装。</p>
+    </header>
+    <div class="layout">
+      <nav aria-label="方案目录">
+        <h2>目录</h2>
+<a href="#current">1. 现有安装方式</a>
+<a href="#usage">2. 用户怎么使用</a>
+<a href="#release">3. 版本与下载来源</a>
+<a href="#switch">4. 本机如何切换版本</a>
+<a href="#rollback">5. 失败、回退与旧安装</a>
+<a href="#acceptance">6. 实施和验收</a>
+      </nav>
+      <article aria-label="方案正文">
+<section aria-labelledby="current">
+<h2 id="current">1. 现有安装方式</h2>
+<p>目前 <code>install.py</code> 会把脚本复制到 Codex 配置目录下的 <code>qq-mail</code>，同时安装技能说明并合并用户级 Hooks。脚本、邮箱凭据和运行记录都有固定的本机位置。安装器按文件替换，尚无安装版本记录、更新来源和整包回退机制。 <a href="../install.py">安装器</a> · <a href="../README.md">使用说明</a></p>
+</section>
+
+<section aria-labelledby="usage">
+<h2 id="usage">2. 用户怎么使用</h2>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th scope="col">操作</th>
+<th scope="col">计划提供的行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>检查更新 <code>--check</code></td>
+<td>显示本机版本、最新适用的正式版和发布说明。监听运行中也可检查。</td>
+</tr>
+<tr>
+<td>应用更新 <code>--apply</code></td>
+<td>下载和验证最新适用版，验证通过后切换。若收信监听仍在运行，保留当前版本，并提示等任务和回信处理后停止监听，再运行一次。</td>
+</tr>
+<tr>
+<td>回退版本 <code>--rollback</code></td>
+<td>在本机把程序切回已验证的上一版。邮箱配置和收信记录继续使用。</td>
+</tr>
+<tr>
+<td>启动时提醒（可选）</td>
+<td>默认关闭。启用后，每台电脑启动收信监听时最多每 24 小时后台检查一次。提示显示在监听窗口，不延迟收信或触发安装。</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>下面是拟议的检查命令。安装器会把 <code>qqmailchat_update.py</code> 放在现有 <code>qq-mail</code> 目录。<code>$update</code> 指向当前 Windows 用户、当前 <code>CODEX_HOME</code> 下的脚本。</p>
+<pre><code class="language-powershell">$profileDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+$update = Join-Path $profileDir 'qq-mail\qqmailchat_update.py'
+python -I -X utf8 $update --check
+</code></pre>
+<p>确认要安装时，把末尾参数改成 <code>--apply</code>。需要回退时单独运行 <code>--rollback</code>。切换完成后，原先使用收信功能的用户按原方式重新启动监听。可以先升级一台电脑，确认正常后再升级其他电脑。同一 QQ 邮箱的机器分别管理本机的版本和检查偏好。</p>
+</section>
+
+<section aria-labelledby="release">
+<h2 id="release">3. 版本与下载来源</h2>
+<p>发布者在现有 <code>jinglikeblue/agent_skills</code> 仓库为 QQMailChat 发布独立的正式版本，例如标签 <code>qqmailchat-v1.2.0</code>。每个版本提供 <code>QQMailChat-v1.2.0.zip</code>、发布说明和 SHA-256 摘要。更新器按 QQMailChat 的标签前缀筛选正式 Release，再按 <code>主版本.次版本.修订号</code> 的数字顺序查找较新版本。这样同仓库其他技能发布或 <code>main</code> 有新提交时，客户端不会误判为 QQMailChat 更新。 <a href="https://docs.github.com/en/rest/releases/releases#list-releases">GitHub Releases API</a> · <a href="https://docs.github.com/en/rest/releases/assets#get-a-release-asset">GitHub Release 资产</a></p>
+<p>安装包包含 <code>install.py</code>、运行所需的脚本、技能说明和清单。清单记录版本、文件列表、最低 Python 版本、更新器兼容版本及本地数据兼容范围。更新器从固定的官方仓库来源下载，用 Release 记录的 SHA-256 校验压缩包，并核对包内版本、文件路径和大小。缺少摘要、压缩包损坏、文件超出清单或版本不兼容时，停止更新。版本来源的信任依赖该 GitHub 仓库的发布权限。</p>
+</section>
+
+<section aria-labelledby="switch">
+<h2 id="switch">4. 本机如何切换版本</h2>
+<ol>
+<li><strong>下载和验证。</strong> 在本机暂存目录内解包，先校验清单、依赖和文件，再用临时配置做离线导入和参数解析自检。</li>
+<li><strong>准备可用版本。</strong> 通过自检的整包存入 <code>qq-mail/versions/&lt;版本&gt;</code>。现有 Hook、收信、凭据窗口等入口继续使用固定路径，并在进程启动时读取 <code>active-release.json</code>，加载一次选中的整套程序。程序资源从版本目录读取，本机数据始终从安装根目录读取。Codex 发现的 <code>SKILL.md</code> 留在固定路径，指引 Codex 从版本记录定位当前版的详细使用说明。</li>
+<li><strong>切换。</strong> 更新器和监听启动都使用现有 <code>inbox.lock</code> 协调。监听先取得锁再选择版本，运行期间持有锁。更新器拿到锁后再次核对当前版，独立备份旧版本记录，再一次替换 <code>active-release.json</code>，记下当前版与上一版。已启动的 Hook 或配置窗口继续使用它们选中的版本。第一阶段保留安装过的版本目录，避免清理仍在使用的文件。 <a href="../codex_qq_inbox.py">监听锁</a></li>
+</ol>
+<p>邮箱授权码、允许发件人、设备名、通知订阅、UID 游标、待发回信和 SQLite 数据继续保存在现有本机位置。版本目录仅存程序和说明。更新检查不读取邮箱数据，下载和回退也不搬动这些文件。常规更新沿用已有 Hook 入口与命令。若首次接入时 Codex 提示重新审查 Hook，用户在原入口完成审查。 <a href="../codex_qq_mail.py">本机状态路径</a></p>
+</section>
+
+<section aria-labelledby="rollback">
+<h2 id="rollback">5. 失败、回退与旧安装</h2>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th scope="col">场景</th>
+<th scope="col">处理方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>无网络、GitHub 限流、下载中断或校验失败</td>
+<td>显示原因，旧版照常可用。下次检查可重试。</td>
+</tr>
+<tr>
+<td>正在监听或两次更新并发</td>
+<td>以本机锁决定能否切换，避免覆盖活动监听器。下载与校验可提前完成。</td>
+</tr>
+<tr>
+<td>更新中退出或掉电</td>
+<td>版本记录以单次替换提交。重启时检查记录指向的版本是否完整。若版本记录或目录受损，使用备份记录恢复上一可用版。</td>
+</tr>
+<tr>
+<td>新版不适合本机</td>
+<td><code>--rollback</code> 切回上一可用版。回退使用当前配置与收信记录，因此首版更新机制要求相邻版本共享的数据格式兼容。遇到不兼容的数据格式时停止切换，提示需要专门迁移。</td>
+</tr>
+<tr>
+<td>现有安装没有版本记录或更新器</td>
+<td>首次下载对应的正式版安装包，运行包内 <code>install.py</code>。接入时先停止监听、退出使用该配置的 Codex，让安装器备份本次会替换的脚本和技能说明。接入失败时恢复原程序，成功后写入实际安装的版本。后续更新通过已安装的入口完成。</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>首次接入由安装器处理旧目录结构，已安装但尚未设置设备名的电脑也走同一升级流程。回退保留当前游标，已处理的历史指令不会因为回退而重新执行。</p>
+</section>
+
+<section aria-labelledby="acceptance">
+<h2 id="acceptance">6. 实施和验收</h2>
+<p>第一阶段包含正式版打包、版本信息、三个更新命令、旧安装接入和使用说明。启动时后台提醒单独验收，可以等一键更新稳定后再启用。审核时需要确认正式版的发布方式，以及第一阶段是否一并做启动提醒。</p>
+<ul>
+<li>用临时 Codex 配置模拟现有安装。升级前后的授权码、设备名、订阅、待发回信和接收游标应保持一致。</li>
+<li>模拟发布新版、已有最新版、没有正式版、资产摘要缺失或篡改、下载中断和监听占锁。结果应能区分检查、准备与已切换。</li>
+<li>在版本切换前后模拟进程退出及重复执行。重启后只加载一个完整版本，并可在离线时回退到上一版。</li>
+<li>用两台电脑分别升级和回退，核对本机设备路由、完成通知和原邮件续聊。两台共用邮箱时，升级一台不影响另一台继续收信。</li>
+</ul>
+</section>
+      </article>
+    </div>
+  </main>
+</body>
+</html>
