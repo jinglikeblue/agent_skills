@@ -442,6 +442,7 @@
             <div class="node outcome"><strong><a href="#stop-hook">登记本轮通知，等待任务结束 →</a></strong></div>
           </div>
           <p class="note">单独输入「修改默认接收通知邮件地址」可打开预填当前邮箱的 Windows 输入框。保存后供后续省略地址的请求使用。</p>
+          <p class="note">标题含 <code>[通知]</code> 且本轮缺少默认邮箱时，在该会话提交任务就会打开同一个输入框。保存后，本轮结束时可使用该地址。</p>
         </section>
 
         <section id="stop-hook" class="phase" aria-labelledby="stop-title">
@@ -458,6 +459,7 @@
               <ol class="recipient-order">
                 <li>本轮已登记的地址（临时地址仅用一轮）</li>
                 <li>当前会话的长期订阅地址</li>
+                <li>标题中 <code>[通知name@example.com]</code> 指定的邮箱</li>
                 <li>标题含 <code>[通知]</code> 时，用已保存的默认邮箱</li>
               </ol>
               <span class="exit">没有可用地址 → 结束。标题含标记但缺少默认邮箱时，记录原因。</span>

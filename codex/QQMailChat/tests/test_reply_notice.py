@@ -97,7 +97,10 @@ class ReplyNotificationTest(unittest.TestCase):
         self.append(type="item_completed", turn_id="reply-turn", item={"type": "UserMessage", "client_id": client_id})
 
     def submit_prompt(self, text, turn_id):
-        event = {"hook_event_name": "UserPromptSubmit", "session_id": THREAD, "turn_id": turn_id, "prompt": text}
+        event = {
+            "hook_event_name": "UserPromptSubmit", "session_id": THREAD, "turn_id": turn_id,
+            "transcript_path": str(self.transcript), "prompt": text,
+        }
         stdin = io.TextIOWrapper(io.BytesIO(json.dumps(event).encode("utf-8")))
         output = io.StringIO()
         with patch.object(mail.sys, "stdin", stdin), contextlib.redirect_stdout(output):
@@ -136,7 +139,7 @@ class ReplyNotificationTest(unittest.TestCase):
         self.assertIn("任务已完成。", send.call_args_list[1].kwargs["body"])
 
     def test_title_marker_is_fallback_to_explicit_recipient_and_subscription(self):
-        self.rename_chat("[通知] 构建排查")
+        self.rename_chat("[通知title@example.com] 构建排查")
         with (patch.object(mail, "prompt_default_recipient", return_value=SENDER),
               patch.object(mail, "send_notice") as send, contextlib.redirect_stdout(io.StringIO())):
             mail.get_default_recipient()
@@ -149,12 +152,88 @@ class ReplyNotificationTest(unittest.TestCase):
             "override@example.com", "subscription@example.com",
         ])
 
-    def test_title_marker_requires_a_saved_default_without_opening_dialog(self):
+    def test_title_address_sends_without_saved_default_and_stops_after_rename(self):
+        recipient = "Build.Alert+test@example.com"
+        self.rename_chat(f"构建排查 [通知] [通知{recipient}] [通知{recipient}]")
+        with (patch.object(mail, "read_default_recipient") as default,
+              patch.object(mail, "prompt_default_recipient") as dialog,
+              patch.object(mail, "send_notice") as send):
+            self.submit_prompt("检查构建。", "first")
+            self.stop_turn("first")
+            self.stop_turn("first")
+            self.rename_chat("构建排查")
+            self.submit_prompt("再次检查构建。", "second")
+            self.stop_turn("second")
+        default.assert_not_called()
+        dialog.assert_not_called()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["recipient"], recipient)
+        self.assertIn("检查构建。", send.call_args.kwargs["body"])
+        self.assertFalse(mail.NOTICE_PREFERENCES.exists())
+
+    def test_invalid_or_conflicting_title_addresses_do_not_send(self):
+        titles = (
+            "[通知bad@example.com extra]",
+            "［通知valid@example.com］",
+            "[通知one@example.com] [通知two@example.com] [通知]",
+        )
+        with (patch.object(mail, "read_default_recipient", return_value=SENDER),
+              patch.object(mail, "send_notice") as send):
+            for index, title in enumerate(titles):
+                with self.subTest(title=title):
+                    self.rename_chat(title)
+                    self.stop_turn(str(index))
+        send.assert_not_called()
+
+    def test_title_marker_prompts_for_default_and_sends_on_the_same_turn(self):
         self.rename_chat("构建排查 [通知]")
+        with (patch.object(mail, "prompt_default_recipient", return_value=SENDER) as dialog,
+              patch.object(mail, "send_notice") as send):
+            _, result = self.submit_prompt("检查测试。", "first")
+            self.assertIn("已保存", result["systemMessage"])
+            self.stop_turn("first")
+            self.submit_prompt("继续检查。", "second")
+            self.stop_turn("second")
+        dialog.assert_called_once()
+        self.assertEqual([request.kwargs["recipient"] for request in send.call_args_list], [SENDER, SENDER])
+        self.assertIn("检查测试。", send.call_args_list[0].kwargs["body"])
+
+    def test_cancel_title_default_allows_retry_and_rename_still_applies_at_stop(self):
+        self.rename_chat("构建排查 [通知]")
+        with (patch.object(mail, "prompt_default_recipient", side_effect=[None, SENDER]) as dialog,
+              patch.object(mail, "send_notice") as send, contextlib.redirect_stderr(io.StringIO())):
+            _, result = self.submit_prompt("检查测试。", "cancel")
+            self.assertIn("已取消", result["systemMessage"])
+            self.stop_turn("cancel")
+            self.assertIsNone(mail.read_default_recipient())
+            self.submit_prompt("继续检查。", "retry")
+            self.rename_chat("构建排查")
+            self.stop_turn("retry")
+        self.assertEqual(dialog.call_count, 2)
+        self.assertEqual(mail.read_default_recipient(), SENDER)
+        send.assert_not_called()
+
+    def test_title_default_dialog_yields_to_existing_recipients(self):
+        self.rename_chat("构建排查 [通知]")
+        with (patch.object(mail, "prompt_default_recipient") as dialog, patch.object(mail, "send_notice") as send,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.submit_prompt("检查测试。\n结束后邮件通知 override@example.com", "explicit")
+            self.submit_prompt("请也检查构建。", "explicit")
+            self.stop_turn("explicit")
+            mail.change_route(THREAD, "subscription@example.com")
+            self.submit_prompt("检查构建。", "subscribed")
+            self.stop_turn("subscribed")
+        dialog.assert_not_called()
+        self.assertEqual([request.kwargs["recipient"] for request in send.call_args_list], [
+            "override@example.com", "subscription@example.com",
+        ])
+
+    def test_stop_does_not_open_default_dialog_when_title_is_changed_mid_turn(self):
         stderr = io.StringIO()
         with (patch.object(mail, "prompt_default_recipient") as dialog, patch.object(mail, "send_notice") as send,
               contextlib.redirect_stderr(stderr)):
             self.submit_prompt("检查测试。", "missing-default")
+            self.rename_chat("构建排查 [通知]")
             self.stop_turn("missing-default")
         dialog.assert_not_called()
         send.assert_not_called()

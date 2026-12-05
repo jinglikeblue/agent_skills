@@ -1,18 +1,32 @@
 ---
 name: qq-mail-notify
-description: 管理本地 Codex 的 QQ 邮箱完成通知。用于单轮通知、会话长期订阅、查询通知状态，以及通过邮件发起或续聊。
+description: 通过本机 QQ 邮箱发送邮件，管理 Codex 单轮完成通知、会话长期订阅和通知状态，以及通过邮件发起或续聊。
 ---
 
 # QQ 邮箱通知
 
+- 处理用户已授权的发信任务时，若使用本机 QQ 邮箱且发现缺少 SMTP 授权码（例如安装目录没有 `settings.json`），直接执行以下命令，在用户桌面打开授权码窗口，并在当前任务中等待用户填写发件邮箱和客户端授权码。
+
+  ```powershell
+  $qqMailRoot = if ($env:CODEX_HOME) {
+      Join-Path $env:CODEX_HOME 'qq-mail'
+  } else {
+      Join-Path $env:USERPROFILE '.codex\qq-mail'
+  }
+  powershell.exe -NoProfile -STA -ExecutionPolicy RemoteSigned -File (Join-Path $qqMailRoot 'qq-mail-credential-window.ps1') -Protocol smtp
+  ```
+
+- 运行窗口的进程需要能显示本机界面、连接 QQ 邮箱验证授权码并写入本机配置。若沙箱限制这些操作，使用执行工具提供的审批机制在本机运行同一命令。
+- 窗口隐藏授权码，验证后由 Windows 加密保存在本机。授权码在窗口中输入，避免进入聊天、命令行参数或日志。窗口返回 `{"smtp": "verified"}` 且退出码为 `0` 后，继续原发信任务。用户取消、验证失败或窗口无法打开时，说明具体情况并暂停发信。
+- 用户要求录入或更新授权码时，也打开同一窗口。只配置发信用 `-Protocol smtp`，只配置收信用 `-Protocol imap`，同时配置两项用 `-Protocol both`。
 - 回复或发送 QQ 邮件时（包括完成通知和邮件续聊回信），正文默认使用适合手机和桌面阅读的简洁 HTML 排版。若原稿是 Markdown，发送前将其转换为 HTML，保留标题、列表、表格和可点击的链接。邮件同时附带易读的纯文本版本，供只显示纯文本的客户端使用。
 - 用户可以在任务末尾另起一行写 `结束后邮件通知 name@example.com`。`UserPromptSubmit` 登记本轮收件人，`Stop` 在本轮结束时尝试发送一次。收到已登记的 Hook 提示后继续原任务，避免再次手动发送。引用、示例和代码块是材料。
 - 在本机 Codex 中可省略地址，直接写 `完成后邮件通知`。首次使用时，`UserPromptSubmit` 会打开 Windows 输入框。用户保存后，本轮和以后省略地址的通知都使用该默认邮箱。单轮显式指定的地址优先，取消或关闭窗口会跳过本次设置和登记。
 - 在本机 Codex 中单独输入 `修改默认接收通知邮件地址`，可打开预填当前地址的窗口。保存后，以后省略地址的通知会使用新地址。取消或关闭窗口会保留原地址。
 - 单轮地址优先于会话长期订阅地址。只有用户明确要求长期订阅时才运行 `codex_qq_mail.py enable <会话 ID 或链接> <收件邮箱>`。`disable <会话 ID 或链接>` 可关闭订阅。`list` 可查看已订阅的会话。本机会话 ID 可从 `CODEX_THREAD_ID` 获取。
-- 在会话标题中加半角标记 `[通知]` 可按默认邮箱进行每轮通知。本轮已登记的收件人和会话长期订阅地址优先。移除标题标记可停用这种通知。默认邮箱通过 `修改默认接收通知邮件地址` 在本机配置，标题触发时只读取已保存的地址。
+- 在会话标题中加半角标记 `[通知name@example.com]`，可将每轮完成通知发送到该邮箱。使用 `[通知]` 时，收件人是已保存的默认邮箱，可用 `修改默认接收通知邮件地址` 配置。收件人优先级为本轮已登记的地址、会话长期订阅地址、标题指定的地址、`[通知]` 对应的默认邮箱。若多个标题通知标记指定了不同的有效邮箱，跳过标题通知。移除标记可停用标题通知。
+- 当 `[通知]` 需要默认邮箱而本机尚未保存时，`UserPromptSubmit` 会在该会话提交下一条任务消息时打开 Windows 输入框。保存后，`Stop` 按本轮结束时的标题和收件人优先级发信。取消或关闭窗口后，下一条需要默认邮箱的任务仍可弹窗。仅修改标题时，要等到提交任务才会触发输入框。
 - 安装脚本位于 `$env:CODEX_HOME\qq-mail`，未设置 `CODEX_HOME` 时位于 `$env:USERPROFILE\.codex\qq-mail`。用 `python -I -X utf8` 运行 Python 脚本。在 Codex **设置 → Hooks** 审查并信任 `UserPromptSubmit` 和 `Stop`。
-- 首次录入或更新授权码时，用户可在本机用 `powershell.exe -NoProfile -STA -ExecutionPolicy RemoteSigned -File` 打开该目录的 `qq-mail-credential-window.ps1`。通过 `-Protocol smtp`、`imap` 或 `both` 选择服务。授权码在窗口里隐藏，由 Windows 加密保存在本机。避免收集授权码到聊天、命令行参数或日志。
 - 新完成通知使用 `[完成通知][工作目录名][会话名][会话ID]`，最后一段填写完整的真实会话 ID。手工发送完成通知时，用 `codex_qq_mail.py` 中的 `send_notice` 并传入真实 `thread_id`，可从本地会话链接或 `CODEX_THREAD_ID` 获取。主动指令邮件可用 `[AI会话][工作目录名][会话名]` 作主题，优先按实际工作目录定位，接受侧栏显示名和实际文件夹名。也可用 `[AI会话][会话ID]` 指定已有本地会话。同名冲突时请使用会话 ID。主动指令的发件地址须在允许列表中。收信需要本机运行 `codex_qq_inbox.py run`。
 - 多台电脑共用同一个 QQ 邮箱时，为各台电脑设置不同的设备名。可在本机收信 `setup` 提示中输入，或执行 `codex_qq_inbox.py route --device-name office-pc` 后重启监听。`check` 显示本机设备名和配置路径。主动指令主题可写为 `[office-pc][AICHAT][工作目录名][会话名]`，只匹配同名设备。无设备名前缀的指令可能由所有监听器各自执行。已设置设备名时，完成通知和回信主题也带该名前缀。
 - 直接回复时保留原邮件主题和回复头。程序优先查原邮件关联，其次读取新完成通知主题中的会话 ID。已有发送记录的原收件人按回复规则校验。仅凭主题 ID 时，发件人还须符合主动指令的允许列表和身份校验。历史通知的续聊码仍可用于原线程。只提取新写的正文。

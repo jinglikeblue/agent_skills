@@ -53,6 +53,7 @@ INVALID_DEVICE_NAME = "设备名须含 1–32 个汉字、英文字母、数字�
 
 # Match a direct instruction at the start of a clause. Wrapper punctuation is optional.
 MAILBOX = r"[a-z0-9_%+\-]+(?:\.[a-z0-9_%+\-]+)*@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+"
+TITLE_NOTICE = re.compile(rf"\[通知(?P<recipient>{MAILBOX})?\]", re.IGNORECASE | re.ASCII)
 RECIPIENT = rf"[`（(]?\s*(?P<recipient>{MAILBOX})\s*[`）)]?"
 WHEN_DONE = (
     r"(?:^|(?<=[，,。；;！？!?]))\s*(?:[-*+]\s+)?(?:\$qq-mail-notify\s+)?(?:请\s*)?(?:等|在)?\s*"
@@ -555,10 +556,10 @@ def record_turn_question(key, question, recipient, *, use_default=False):
             )
 
 
-def take_turn_notice(key, route=None, *, title_marked=False):
+def take_turn_notice(key, route=None, *, title_notice=None):
     if not key:
         return (read_route(route) if route else None), ""
-    if not (route or title_marked or TURN_NOTICES.is_file()):
+    if route is None and title_notice is None and not TURN_NOTICES.is_file():
         return None, ""
     with closing(sqlite3.connect(TURN_NOTICES, timeout=2)) as db, db:
         ensure_turn_tables(db)
@@ -567,8 +568,8 @@ def take_turn_notice(key, route=None, *, title_marked=False):
         row = db.execute("SELECT recipient FROM notices WHERE turn_key=?", (key,)).fetchone()
         recipient = row[0] if row is not None else (read_route(route) if route else None)
         # A claimed row has a NULL recipient. Keep it distinct from an unclaimed turn.
-        if row is None and not recipient and title_marked:
-            recipient = read_default_recipient()
+        if row is None and not recipient and title_notice is not None:
+            recipient = title_notice or read_default_recipient()
             if not recipient:
                 print("标题包含 [通知]，但还没有可用的默认收件邮箱。", file=sys.stderr)
         if recipient:
@@ -587,17 +588,46 @@ def latest_state_db():
     return max(databases, key=lambda path: int(path.stem.removeprefix("state_")), default=None)
 
 
-def title_requests_notice(thread_id):
+def read_title_notice(thread_id):
+    """Return a title recipient, an empty string for the saved default, or None."""
     # Match the stored title before subject formatting changes its ASCII brackets.
     state = latest_state_db() if thread_id else None
     if state is None:
-        return False
+        return None
     try:
         with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             row = db.execute("SELECT name FROM threads WHERE id=?", (thread_id,)).fetchone()
     except sqlite3.Error:
+        return None
+    if not (row and isinstance(row[0], str)):
+        return None
+    recipients = set()
+    use_default = False
+    for match in TITLE_NOTICE.finditer(row[0]):
+        address = match["recipient"]
+        if address is None:
+            use_default = True
+            continue
+        try:
+            recipients.add(email_address(address))
+        except ValueError:
+            continue
+    if len(recipients) > 1:
+        return None
+    return next(iter(recipients), "" if use_default else None)
+
+
+def title_needs_default_recipient(event, key):
+    thread_id = hook_chat_id(event)
+    if read_title_notice(thread_id) != "" or read_default_recipient():
         return False
-    return bool(row and isinstance(row[0], str) and "[通知]" in row[0])
+    if read_route(ROUTES / f"{thread_id}.json"):
+        return False
+    if not TURN_NOTICES.is_file():
+        return True
+    # A steering prompt can belong to a turn that already has a recipient.
+    with closing(sqlite3.connect(TURN_NOTICES.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        return db.execute("SELECT 1 FROM notices WHERE turn_key=?", (key,)).fetchone() is None
 
 
 def reply_turn_events(transcript, *, turn_id=None):
@@ -726,20 +756,25 @@ def run_prompt_hook():
         recipient = next(iter(recipients)) if len(recipients) == 1 else None
         use_default = use_default and not recipients
         feedback = None
-        if edit_default or use_default:
-            try:
+        try:
+            title_default = not (edit_default or use_default or recipients) and title_needs_default_recipient(event, key)
+            if edit_default or use_default or title_default:
                 selected = get_default_recipient(edit=edit_default)
-            except subprocess.TimeoutExpired:
-                feedback = "默认收件邮箱设置超时。请重新输入指令。"
-            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
-                feedback = "默认收件邮箱读取或保存失败。请重新输入指令。"
-            else:
                 if edit_default:
                     feedback = "默认收件邮箱已保存。" if selected else "已取消修改默认收件邮箱。"
+                elif title_default:
+                    # Leave recipient selection to Stop so a title change still takes effect.
+                    feedback = "默认收件邮箱已保存。" if selected else "已取消设置默认收件邮箱。"
+                    if selected and not configured:
+                        feedback += "请先配置 QQ SMTP 发信。"
                 elif selected:
                     recipient = selected
                 else:
                     feedback = "已取消设置默认收件邮箱，本次请求未登记。"
+        except subprocess.TimeoutExpired:
+            feedback = "默认收件邮箱设置超时。请重新输入指令。"
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            feedback = "默认收件邮箱读取或保存失败。请重新输入指令。"
         if configured and not edit_default:
             record_turn_question(key, question, recipient, use_default=use_default)
         if len(recipients) > 1:
@@ -766,8 +801,8 @@ def run_hook():
         thread_id = hook_chat_id(event)
         route = ROUTES / f"{thread_id}.json" if thread_id else None
         key = turn_key(event)
-        title_marked = bool(key and title_requests_notice(thread_id))
-        recipient, question = take_turn_notice(key, route, title_marked=title_marked)
+        title_notice = read_title_notice(thread_id) if key else None
+        recipient, question = take_turn_notice(key, route, title_notice=title_notice)
         if recipient and not reply_covers_recipient(event, thread_id, recipient):
             subject, body = notice_content(event, question)
             send_notice(test=False, recipient=recipient, subject=subject, body=body, thread_id=thread_id)
